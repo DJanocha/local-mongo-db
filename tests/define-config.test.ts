@@ -1,8 +1,10 @@
+import fs from "node:fs";
 import path from "node:path";
 
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { defineConfig, resolveConfig } from "../src/define-config";
+import { cleanupTempDir, createTempDir } from "./helpers";
 
 const BASE_PATHS = {
   dbSnapshotsPath: "/tmp/localDb",
@@ -28,7 +30,6 @@ describe("resolveConfig", () => {
       ...BASE_PATHS,
       envKeyMapper: BASE_MAPPER,
     });
-    expect(resolved.containerName).toBe("mongodb");
     expect(resolved.port).toBe(27017);
     expect(resolved.version).toBe("6.0.13-ubi8");
     expect(resolved.hostedDbUrlEnvKey).toBe("DATABASE_URL");
@@ -159,6 +160,47 @@ describe("resolveConfig", () => {
         { envKey: "DATABASE_URL", value: "mongodb://localhost:27099" },
         { envKey: "DEBUG_PORT", value: "27099" },
       ]);
+    });
+  });
+
+  describe("default containerName", () => {
+    let tmp: string;
+    beforeEach(() => {
+      tmp = createTempDir("container-name");
+    });
+    afterEach(() => {
+      cleanupTempDir(tmp);
+    });
+
+    const resolveIn = (configDir: string, port?: number) =>
+      resolveConfig(
+        { ...BASE_PATHS, envKeyMapper: BASE_MAPPER, port },
+        path.join(configDir, "local-mongo-db.config.ts"),
+      );
+
+    it("derives local-mongo-<sanitized pkg name>-<port> from the nearest package.json", () => {
+      fs.writeFileSync(
+        path.join(tmp, "package.json"),
+        JSON.stringify({ name: "@Crispal/Web App" }),
+      );
+      const configDir = path.join(tmp, "local-db");
+      fs.mkdirSync(configDir);
+
+      expect(resolveIn(configDir).containerName).toBe(
+        "local-mongo-crispal-web-app-27017",
+      );
+      expect(resolveIn(configDir, 27018).containerName).toBe(
+        "local-mongo-crispal-web-app-27018",
+      );
+    });
+
+    it("falls back to the config dir's basename without a package.json", () => {
+      const configDir = path.join(tmp, "My Project");
+      fs.mkdirSync(configDir);
+
+      expect(resolveIn(configDir).containerName).toBe(
+        "local-mongo-my-project-27017",
+      );
     });
   });
 
