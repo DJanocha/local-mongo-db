@@ -1,10 +1,12 @@
-import { execFileSync, execSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 
 import { format } from "date-fns";
 import { MongoClient } from "mongodb";
 
+import { podmanRuntime, type ContainerRuntime } from "./container-runtime";
 import type { EnvVariable, ResolvedLocalMongoConfig } from "./define-config";
 import { appendEnvVars, readEnvKey, removeEnvKeys } from "./env-file";
 import { delay } from "./utils/async";
@@ -25,15 +27,51 @@ export type LocalMongoManagerOptions = {
    * When `false`, the manager does NOT install SIGINT/SIGTERM/SIGHUP/
    * uncaughtException/unhandledRejection handlers. Default `true`.
    * Tests pass `false` so the test runner's own signal handling stays clean.
+   * Either way, `start()` listens for SIGINT/SIGTERM while it waits in the
+   * foreground, and removes those listeners when it returns.
    */
   registerSignalHandlers?: boolean;
+  /** Runs the podman calls. Defaults to the `podman` CLI; tests pass a fake. */
+  runtime?: ContainerRuntime;
 };
+
+export type ContainerOptions = {
+  /**
+   * Delete the `<containerName>_data` volume: before creating the container
+   * on start/detach, or after removing it on stop. Never while a container
+   * with our name exists, and podman refuses while any container uses it.
+   */
+  reset?: boolean;
+};
+
+/**
+ * What this run did to the container, which decides cleanup:
+ * - `none`: reused a running one → leave it running.
+ * - `started`: started a stopped one → `podman stop`, never `rm`.
+ * - `created`: created it → `podman rm -f` by exact name.
+ */
+type Ownership = "none" | "started" | "created";
+
+/** `true` when anything accepts a TCP connection on 127.0.0.1:<port>. */
+const isPortTaken = (port: number): Promise<boolean> =>
+  new Promise((resolve) => {
+    const socket = net.connect({ host: "127.0.0.1", port });
+    const done = (taken: boolean) => {
+      socket.destroy();
+      resolve(taken);
+    };
+    socket.setTimeout(1000);
+    socket.once("connect", () => done(true));
+    socket.once("timeout", () => done(false));
+    socket.once("error", () => done(false));
+  });
 
 export class LocalMongoManager {
   private readonly config: ResolvedLocalMongoConfig;
   private readonly dumpPath: string;
-  private isCleanupRunning = false;
-  private mongoProcess: ReturnType<typeof spawn> | null = null;
+  private readonly runtime: ContainerRuntime;
+  /** `null` while this run has nothing to clean up. */
+  private owned: Ownership | null = null;
   private hostedAtlasUri: string | undefined = undefined;
 
   constructor(
@@ -41,6 +79,7 @@ export class LocalMongoManager {
     options: LocalMongoManagerOptions = {},
   ) {
     this.config = config;
+    this.runtime = options.runtime ?? podmanRuntime;
 
     if (!fs.existsSync(config.dbSnapshotsPath)) {
       fs.mkdirSync(config.dbSnapshotsPath, { recursive: true });
@@ -98,105 +137,154 @@ export class LocalMongoManager {
     });
   }
 
-  private isPodmanRunning(): boolean {
-    try {
-      const output = execSync("podman machine list").toString();
-      return output.includes("Currently running");
-    } catch {
-      return false;
-    }
-  }
-
-  private async waitForMongoDB(proc: ReturnType<typeof spawn>): Promise<void> {
+  /** Polls the container state and a mongosh ping; fails fast if it exits. */
+  private async waitForMongoDB(): Promise<void> {
+    const name = this.config.containerName;
     const maxAttempts = 60;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      if (proc.exitCode !== null) {
+      if (!this.runtime.inspect(name)?.running) {
         throw new Error(
-          `MongoDB container "${this.config.containerName}" exited (code ${proc.exitCode}) before becoming ready. ` +
-            `Run \`podman logs ${this.config.containerName}\` for details — a common cause is another container already holding its data volume.`,
+          `MongoDB container "${name}" exited before becoming ready. ` +
+            `Run \`podman logs ${name}\` for details — a common cause is another container already holding its data volume.`,
         );
       }
-      try {
-        execSync(
-          `podman exec ${this.config.containerName} mongosh --eval "db.runCommand('ping').ok"`,
-          { stdio: "ignore" },
-        );
-        return;
-      } catch {
-        await delay(1000);
-      }
+      if (this.runtime.ping(name)) return;
+      await delay(1000);
     }
     throw new Error(
-      `MongoDB container "${this.config.containerName}" did not become ready within ${maxAttempts}s.`,
+      `MongoDB container "${name}" did not become ready within ${maxAttempts}s.`,
     );
   }
 
-  private async ensureContainerStopped(): Promise<void> {
-    if (this.mongoProcess) {
-      try {
-        process.kill(-this.mongoProcess.pid!, "SIGTERM");
-        await delay(2000);
-      } catch {
-        // best-effort
+  /**
+   * Starts or reuses the container named in the config, waits until mongod
+   * answers and writes the env vars. Sets `owned` as soon as the container
+   * is up, so a failed wait still cleans up what this run brought up.
+   */
+  private async bringUp({ reset = false }: ContainerOptions): Promise<void> {
+    const { containerName: name, port } = this.config;
+    this.runtime.ensureMachine();
+
+    const info = this.runtime.inspect(name);
+    if (info && info.hostPort !== port) {
+      throw new Error(
+        `Container "${name}" maps host port ${info.hostPort ?? "(none)"} to 27017, but the config asks for ${port}. ` +
+          "Use that port or another container name.",
+      );
+    }
+    if (info && reset) {
+      throw new Error(
+        `Cannot reset "${name}_data": container "${name}" exists. Remove it and its data with stop + reset first.`,
+      );
+    }
+
+    if (info?.running) {
+      log.step(`Reusing running container "${name}"; it keeps running on exit.`);
+      this.owned = "none";
+    } else {
+      if (await isPortTaken(port)) {
+        throw new Error(
+          `Port ${port} is already in use by another process; local-mongo-db will not free it. Pick another port with --port.`,
+        );
+      }
+      if (info) {
+        log.step(`Starting stopped container "${name}"...`);
+        this.runtime.start(name);
+        this.owned = "started";
+      } else {
+        if (reset) this.removeDataVolume();
+        log.step(`Creating container "${name}" (pulls the image on first use)...`);
+        this.runtime.run([
+          "-d",
+          "--name",
+          name,
+          "-p",
+          `${port}:27017`,
+          "-v",
+          `${name}_data:/data/db`,
+          "--stop-timeout",
+          "30",
+          "--init",
+          `docker.io/mongodb/mongodb-community-server:${this.config.version}`,
+          "mongod",
+          "--quiet",
+          "--logpath",
+          "/dev/null",
+          "--noauth",
+          "--bind_ip_all",
+          "--ipv6",
+          "--nounixsocket",
+          "--nojournal",
+          "--setParameter",
+          "diagnosticDataCollectionEnabled=false",
+        ]);
+        this.owned = "created";
       }
     }
 
+    log.info("Waiting for MongoDB to be ready...");
     try {
-      log.step("Checking for rootless-cni-infra container...");
-      execSync(`podman container exists rootless-cni-infra`, {
-        stdio: "ignore",
-      });
-      log.step("Removing rootless-cni-infra container...");
-      execSync(`podman rm -f rootless-cni-infra`, { stdio: "ignore" });
-      log.step("rootless-cni-infra container removed");
-    } catch {
-      // not present
+      await this.waitForMongoDB();
+    } catch (error) {
+      await this.cleanup();
+      throw error;
     }
+    log.success("MongoDB is ready!");
 
+    mightFailSync(() => {
+      const vars = this.resolveEnvVariables();
+      // Strip first so repeated detach/start runs don't stack duplicates.
+      removeEnvKeys(
+        this.config.envLocalPath,
+        vars.map((v) => v.envKey),
+      );
+      appendEnvVars(this.config.envLocalPath, vars);
+    });
+  }
+
+  /** Deletes `<name>_data`. Podman refuses while any container uses it. */
+  private removeDataVolume(): void {
+    const volume = `${this.config.containerName}_data`;
+    log.step(`Removing data volume "${volume}"...`);
     try {
-      execSync(`podman container exists ${this.config.containerName}`, {
-        stdio: "ignore",
-      });
-      log.step("Existing MongoDB container found, removing it...");
-      execSync(`podman rm -f ${this.config.containerName}`, {
-        stdio: "ignore",
-      });
-      log.step("Container removed successfully");
-    } catch {
-      // not present
+      this.runtime.volumeRm(volume);
+    } catch (error) {
+      throw new Error(
+        `Refusing to delete volume "${volume}"; a container may still use it.\n${(error as Error).message}`,
+      );
     }
   }
 
-  private ensurePortFreed() {
-    log.step("Ensuring port is freed...");
-    const { port } = this.config;
-    try {
-      execSync(`lsof -i :${port}`, { stdio: "ignore" });
-      log.warn(`Port ${port} is still in use, attempting to free it`);
+  private stripEnvVars(): void {
+    if (!fs.existsSync(this.config.envLocalPath)) return;
+    log.step("Removing local database configuration...");
+    removeEnvKeys(
+      this.config.envLocalPath,
+      this.resolveEnvVariables().map((v) => v.envKey),
+    );
+    log.step("Local database configuration removed");
+  }
 
-      try {
-        execSync(`lsof -ti :${port} | xargs kill -9`, { stdio: "ignore" });
-        log.step("Killed process using port");
-      } catch {
-        log.step("No process to kill");
-      }
-
-      try {
-        execSync(`podman port rm ${port}`, { stdio: "inherit" });
-        log.step("Port mapping removed");
-      } catch {
-        log.step("No podman port mapping found");
-      }
-
-      try {
-        execSync(`lsof -i :${port}`, { stdio: "ignore" });
-        log.warn(`Warning: Port ${port} is still in use after cleanup`);
-      } catch {
-        log.step(`Port ${port} is now free`);
-      }
-    } catch {
-      log.step(`Port ${port} is already free`);
-    }
+  /** Resolves on SIGINT/SIGTERM, or once the container stops running. */
+  private waitForStop(): Promise<void> {
+    const name = this.config.containerName;
+    return new Promise((resolve) => {
+      const finish = () => {
+        clearInterval(timer);
+        process.off("SIGINT", finish);
+        process.off("SIGTERM", finish);
+        resolve();
+      };
+      // The interval also keeps Node alive: `run -d` leaves no child process.
+      const timer = setInterval(() => {
+        if (!mightFailSync(() => this.runtime.inspect(name)).result?.running) {
+          log.warn("\nMongoDB container stopped");
+          finish();
+        }
+      }, 2000);
+      process.on("SIGINT", finish);
+      process.on("SIGTERM", finish);
+    });
   }
 
   private writeDbToBsonFile({ filePath }: { filePath: string }): boolean {
@@ -277,33 +365,34 @@ export class LocalMongoManager {
     }
   }
 
-  private async cleanup() {
-    if (this.isCleanupRunning) {
-      log.step("Cleanup already in progress, skipping duplicate cleanup");
-      return;
-    }
-    this.isCleanupRunning = true;
+  /**
+   * Undoes what this run brought up: strips this checkout's env keys, then
+   * removes a container it created or stops one it started. A reused
+   * container keeps running. No-op when there is nothing to undo, so a
+   * signal handler and `start()` may both call it.
+   */
+  async cleanup(): Promise<void> {
+    const owned = this.owned;
+    if (owned === null) return;
+    this.owned = null;
 
-    if (fs.existsSync(this.config.envLocalPath)) {
-      log.step("Removing local database configuration...");
-      removeEnvKeys(
-        this.config.envLocalPath,
-        this.resolveEnvVariables().map((v) => v.envKey),
-      );
-      log.step("Local database configuration removed");
-    }
-
+    const name = this.config.containerName;
+    this.stripEnvVars();
     try {
       log.info("\nStarting cleanup process...");
-      await this.ensureContainerStopped();
-      this.ensurePortFreed();
+      if (owned === "created") {
+        log.step(`Removing container "${name}" created by this run...`);
+        this.runtime.rm(name);
+      } else if (owned === "started") {
+        log.step(`Stopping container "${name}" started by this run...`);
+        this.runtime.stop(name);
+      } else {
+        log.step(`Leaving container "${name}" running; this run did not start it.`);
+      }
       log.success("Cleanup completed successfully");
       log.success("Switched back to hosted database");
     } catch (error) {
       log.error("Error during cleanup:", (error as Error).message);
-    } finally {
-      this.isCleanupRunning = false;
-      this.mongoProcess = null;
     }
   }
 
@@ -380,100 +469,65 @@ export class LocalMongoManager {
     process.exit(0);
   }
 
-  async start() {
-    if (!this.isPodmanRunning()) {
-      log.step("Starting podman machine...");
-      execSync("podman machine start", { stdio: "ignore" });
-    }
-
-    await this.ensureContainerStopped();
-
-    log.step(`Checking MongoDB image (version: ${this.config.version})...`);
-    try {
-      execSync(
-        `podman image exists docker.io/mongodb/mongodb-community-server:${this.config.version}`,
-        { stdio: "ignore" },
-      );
-      log.step("MongoDB image already exists locally");
-    } catch {
-      log.step("MongoDB image not found locally, pulling...");
-      try {
-        execSync(
-          `podman pull docker.io/mongodb/mongodb-community-server:${this.config.version}`,
-          { stdio: "ignore" },
-        );
-        log.step("MongoDB image pulled successfully");
-      } catch (error) {
-        log.error("Failed to pull MongoDB image:", error);
-        process.exit(1);
-      }
-    }
-
-    log.info("Starting MongoDB container...");
-    const mongoProcess = spawn(
-      "podman",
-      [
-        "run",
-        "--rm",
-        "--name",
-        this.config.containerName,
-        "-p",
-        `${this.config.port}:27017`,
-        "-v",
-        `${this.config.containerName}_data:/data/db`,
-        "--stop-timeout",
-        "30",
-        "--init",
-        `docker.io/mongodb/mongodb-community-server:${this.config.version}`,
-        "mongod",
-        "--quiet",
-        "--logpath",
-        "/dev/null",
-        "--noauth",
-        "--bind_ip_all",
-        "--ipv6",
-        "--nounixsocket",
-        "--nojournal",
-        "--setParameter",
-        "diagnosticDataCollectionEnabled=false",
-      ],
-      {
-        stdio: "ignore",
-        detached: false,
-      },
-    );
-    this.mongoProcess = mongoProcess;
-
-    mongoProcess.on("error", () => {
-      log.error("MongoDB container process error");
-      void this.cleanup();
-    });
-
-    log.info("Waiting for MongoDB to be ready...");
-    await this.waitForMongoDB(mongoProcess);
-    log.success("MongoDB is ready!");
-
-    mightFailSync(() =>
-      appendEnvVars(this.config.envLocalPath, this.resolveEnvVariables()),
-    );
+  /**
+   * Foreground mode: start or reuse the container, then block until
+   * SIGINT/SIGTERM (or the container stops) and clean up by ownership.
+   */
+  async start(options: ContainerOptions = {}): Promise<void> {
+    await this.bringUp(options);
 
     banner(
       [
         "Local MongoDB is running!",
+        `Container: ${this.config.containerName}`,
         `Connection string: mongodb://localhost:${this.config.port}`,
-        "Use Ctrl+C to stop the database and switch back to the hosted DB",
+        this.owned === "none"
+          ? "Use Ctrl+C to switch back to the hosted DB (the shared container keeps running)"
+          : "Use Ctrl+C to stop the database and switch back to the hosted DB",
       ],
       colors.green,
     );
 
-    await new Promise<void>((resolve) =>
-      this.mongoProcess!.on("close", (code) => {
-        if (code !== 0) {
-          log.warn("\nMongoDB container stopped");
-        }
-        void this.cleanup().then(() => resolve());
-      }),
+    await this.waitForStop();
+    await this.cleanup();
+  }
+
+  /**
+   * Starts or reuses the container, waits until Mongo answers, writes the
+   * env vars and returns. The container keeps running; remove it with `stop()`.
+   */
+  async detach(options: ContainerOptions = {}): Promise<void> {
+    await this.bringUp(options);
+    // Handed over to the user: nothing later in this run may stop or remove it.
+    this.owned = null;
+
+    banner(
+      [
+        "Local MongoDB is running in the background!",
+        `Container: ${this.config.containerName}`,
+        `Connection string: mongodb://localhost:${this.config.port}`,
+        "Stop it with --stop",
+      ],
+      colors.green,
     );
+  }
+
+  /**
+   * Removes the container by exact name (`rm -f`) and strips this
+   * checkout's env keys. With `reset`, then deletes its data volume.
+   */
+  stop(options: ContainerOptions = {}): void {
+    const name = this.config.containerName;
+    if (this.runtime.inspect(name)) {
+      log.step(`Removing container "${name}"...`);
+      this.runtime.rm(name);
+      log.success(`Container "${name}" removed`);
+    } else {
+      log.step(`No container named "${name}"; nothing to remove.`);
+    }
+    this.owned = null;
+    this.stripEnvVars();
+    if (options.reset) this.removeDataVolume();
   }
 
   pull(): boolean {
