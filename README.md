@@ -176,7 +176,10 @@ Several checkouts or agents can share one Mongo container. Each keeps its own da
 
    // The checkout's root folder name, e.g. "app" or "app-agent-a".
    // This file sits in apps/web/, so the root is two levels up.
-   const checkout = path.basename(path.resolve(import.meta.dirname, "../.."));
+   // Mongo db names can't hold `.`, `/`, spaces or `$`, so swap those out.
+   const checkout = path
+     .basename(path.resolve(import.meta.dirname, "../.."))
+     .replace(/[^a-zA-Z0-9_-]/g, "_");
 
    export default defineConfig({
      containerName: "local-mongo-shared", // same in every checkout
@@ -211,11 +214,12 @@ Keep in mind:
 - Use `--detach`, not `--start`. A `--start` run that created the container removes it on exit, under the other checkouts.
 - Use the same port everywhere. A container mapped to another port is an error.
 - `--stop` removes the container for every checkout, but strips only this checkout's env keys.
-- Snapshots cover the whole instance. `--save-as` dumps every checkout's databases. `--load` and `pull` drop and restore every collection in the archive, whatever its prefix.
+- Snapshots cover the whole instance. `--save-as` dumps every checkout's databases. `--load` and `pull` drop and restore every collection in the archive, under the archive's database names, not your prefix.
+- To restore into your prefix, set `namespaceTransform`, e.g. `` { from: "app.*", to: `${checkout}_app.*` } ``.
 
 The derived default name `local-mongo-<pkg>-<port>` already matches across checkouts of one package. A fixed `containerName` makes that explicit and lets other packages join.
 
-## Upgrading from 0.2.x
+## Migration from 0.2.x
 
 The data volume is named `<containerName>_data`. Projects that relied on the old default `mongodb` lose sight of their `mongodb_data` volume. The data is not deleted, just not mounted. To keep it, set `containerName: "mongodb"` in the config:
 

@@ -18,7 +18,6 @@ Several checkouts and agents can now share one local Mongo container. The CLI to
 - `--reset`: delete the `<containerName>_data` volume. Use `--stop --reset`, or `--start` / `--detach` with `--reset` when no container with that name exists.
 - `--container-name <name>`: set the container name for one run, over the config.
 - CJS exports: `.`, `/env` and `/env/schema` gain a `require` condition. They now load under ESM `import`, `require()` and tsx in CJS packages.
-- `LocalMongoManager`: `detach()`, `stop()`, an optional `{ reset }` argument on `start()`, and a `runtime` option. New types: `ContainerOptions`, `ContainerRuntime`, `ContainerInfo`.
 
 ### Library API unchanged
 
