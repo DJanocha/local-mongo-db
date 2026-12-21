@@ -52,7 +52,6 @@ import { defineConfig } from "@danieljanocha/local-mongo-db/env";
 import { localMongoEnv } from "./local-mongo-env";
 
 export default defineConfig({
-  containerName: "mongodb",
   port: 27011,
   version: "6.0.13-ubi8",
   dbSnapshotsPath: "./snapshots", // resolved relative to THIS file
@@ -109,7 +108,7 @@ Single source of truth: the env-var names live in `local-mongo-env.ts`; both the
 
 | Field | Default | Description |
 |---|---|---|
-| `containerName` | `"mongodb"` | Podman container name. |
+| `containerName` | `local-mongo-<pkg>-<port>` | Podman container name. `<pkg>` is the `name` of the nearest `package.json` at or above the config file's folder. Data lives in the `<containerName>_data` volume. Overridable at runtime with `--container-name`. |
 | `port` | `27017` | Local TCP port. Overridable at runtime with `--port`. |
 | `version` | `"6.0.13-ubi8"` | `mongodb-community-server` image tag. |
 | `dbSnapshotsPath` | — | Directory for `.bson` snapshots and the `dump/` working dir. Config-file-relative. |
@@ -125,24 +124,109 @@ Single source of truth: the env-var names live in `local-mongo-env.ts`; both the
 ## CLI flags
 
 ```
---config <path>    Use a specific config file (overrides auto-discovery)
---list             List all available snapshots
---load-last        Load the most recent DB snapshot
---load <slug>      Load a specific snapshot by slug
---save-as <name>   Save the current database state with the given name
---start            Start local MongoDB without the interactive wizard
---push <slug>      DANGEROUS: push a snapshot to hosted DB (requires confirmation)
---push-current     DANGEROUS: push current local DB to hosted (requires confirmation)
--p, --port <n>     MongoDB port (overrides the config default)
+--config <path>          Use a specific config file (overrides auto-discovery)
+--list                   List all available snapshots
+--load-last              Load the most recent DB snapshot
+--load <slug>            Load a specific snapshot by slug
+--save-as <name>         Save the current database state with the given name
+--start                  Start or reuse local MongoDB without the wizard; Ctrl+C to exit
+--detach                 Start or reuse the container, wait until Mongo answers, exit 0, leave it running
+--keep-running           Alias for --detach
+--stop                   Remove the named container; its data volume stays
+--reset                  Delete the <containerName>_data volume: with --stop, or with --start/--detach when no container exists
+--container-name <name>  Container name (overrides the config)
+--push <slug>            DANGEROUS: push a snapshot to hosted DB (requires confirmation)
+--push-current           DANGEROUS: push current local DB to hosted (requires confirmation)
+-p, --port <n>           MongoDB port (overrides the config default)
 ```
 
 `--push` and `--push-current` only appear when `enablePushToHosted: true`.
 
 With no flags, an interactive wizard appears. `push` and `duplicate-hosted-db` choices appear only when their corresponding `enable*` flag is on.
 
+## Container lifecycle
+
+The CLI touches only the container named by `containerName` (or `--container-name`). It never kills processes and never touches other containers.
+
+| Container with that name | `--start` | On exit (Ctrl+C / SIGTERM) |
+|---|---|---|
+| running | reused | left running |
+| stopped | started | stopped, not removed |
+| none | created, data in `<containerName>_data` | removed by exact name; the volume stays |
+
+If something other than that container holds the port, the CLI exits with an error naming the port. `--detach` starts the same way, then exits 0 and leaves the container running. `--stop` removes it.
+
 ## What "env injection" means
 
-While the local DB is running, the CLI **appends** every mapper-derived env key (plus `extraEnvVariables`) to `envLocalPath`. Each `envKeyMapper.dbUrl` entry gets `mongodb://localhost:${port}`; each `envKeyMapper.dbSource` entry gets `"local"`. On Ctrl+C / SIGTERM it **strips** those same keys back out. The "local override" tricks your app into talking to the local container while leaving your hosted `envPath` untouched.
+Once Mongo answers, the CLI **appends** every mapper-derived env key (plus `extraEnvVariables`) to `envLocalPath`. Each `envKeyMapper.dbUrl` entry gets `mongodb://localhost:${port}`; each `envKeyMapper.dbSource` entry gets `"local"`. When a `--start` run exits (Ctrl+C / SIGTERM), it **strips** those same keys back out, even if the container keeps running. After `--detach` the keys stay until `--stop`. The "local override" tricks your app into talking to the local container while leaving your hosted `envPath` untouched.
+
+## Sharing one container across checkouts
+
+Several checkouts or agents can share one Mongo container. Each keeps its own databases under its own name prefix.
+
+1. Pin the container name and port. Use the same values in every checkout. Give each checkout its own prefix through `extraEnvVariables`:
+
+   ```ts
+   // apps/web/local-mongo-db.config.ts
+   import path from "node:path";
+
+   import { defineConfig } from "@danieljanocha/local-mongo-db/env";
+
+   import { localMongoEnv } from "./local-mongo-env";
+
+   // The checkout's root folder name, e.g. "app" or "app-agent-a".
+   // This file sits in apps/web/, so the root is two levels up.
+   const checkout = path.basename(path.resolve(import.meta.dirname, "../.."));
+
+   export default defineConfig({
+     containerName: "local-mongo-shared", // same in every checkout
+     port: 27017, // same in every checkout
+     dbSnapshotsPath: "./snapshots",
+     envLocalPath: "../../.env.local",
+     envPath: "../../.env",
+     envKeyMapper: localMongoEnv.envKeyMapper,
+     extraEnvVariables: () => [{ envKey: "DB_PREFIX", value: checkout }],
+   });
+   ```
+
+   The connection string has no database name. Your app builds its database names from the prefix, e.g. `` `${process.env.DB_PREFIX}_app` ``.
+
+2. Start it detached, from any checkout:
+
+   ```sh
+   pnpm db:local --detach
+   ```
+
+   The first run creates the container. Later runs reuse it. Each run waits until Mongo answers, writes its own env keys, exits 0 and leaves the container running.
+
+3. When everyone is done, from any checkout:
+
+   ```sh
+   pnpm db:local --stop          # removes the container; data stays in local-mongo-shared_data
+   pnpm db:local --stop --reset  # also deletes the data
+   ```
+
+Keep in mind:
+
+- Use `--detach`, not `--start`. A `--start` run that created the container removes it on exit, under the other checkouts.
+- Use the same port everywhere. A container mapped to another port is an error.
+- `--stop` removes the container for every checkout, but strips only this checkout's env keys.
+- Snapshots cover the whole instance. `--save-as` dumps every checkout's databases. `--load` and `pull` drop and restore every collection in the archive, whatever its prefix.
+
+The derived default name `local-mongo-<pkg>-<port>` already matches across checkouts of one package. A fixed `containerName` makes that explicit and lets other packages join.
+
+## Upgrading from 0.2.x
+
+The data volume is named `<containerName>_data`. Projects that relied on the old default `mongodb` lose sight of their `mongodb_data` volume. The data is not deleted, just not mounted. To keep it, set `containerName: "mongodb"` in the config:
+
+```ts
+export default defineConfig({
+  containerName: "mongodb", // mounts the existing mongodb_data volume
+  // ...
+});
+```
+
+The CLI no longer kills processes by port or removes `rootless-cni-infra`. A busy port is now an error. See [CHANGELOG.md](./CHANGELOG.md) for the full list. The library API is unchanged.
 
 ## License
 
