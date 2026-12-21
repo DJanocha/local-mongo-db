@@ -169,8 +169,6 @@ describe("LocalMongoManager lifecycle (no MMS)", () => {
     });
   });
 
-  // Default name derivation is covered in define-config.test.ts
-  // ("default containerName").
   describe("container ownership (fake runtime)", () => {
     const NAME = "local-mongo-unit-test";
     let port: number;
@@ -254,6 +252,35 @@ describe("LocalMongoManager lifecycle (no MMS)", () => {
       manager.stop();
       await startThenExit(manager);
       expect(fake.calls.map(([cmd]) => cmd)).toEqual(["run", "rm", "run", "rm"]);
+    });
+
+    it("default name → local-mongo-<pkg>-<port> from package.json, used for run and rm", async () => {
+      fs.writeFileSync(
+        path.join(tmpDir, "package.json"),
+        JSON.stringify({ name: "@acme/shop" }),
+      );
+      const config = resolveConfig(
+        {
+          envPath,
+          envLocalPath,
+          dbSnapshotsPath,
+          port,
+          envKeyMapper: { dbUrl: "DATABASE_URL" },
+        },
+        path.join(tmpDir, "local-mongo-db.config.ts"),
+      );
+      const name = `local-mongo-acme-shop-${port}`;
+      expect(config.containerName).toBe(name);
+
+      const fake = fakeRuntime();
+      await startThenExit(
+        new LocalMongoManager(config, {
+          registerSignalHandlers: false,
+          runtime: fake.runtime,
+        }),
+      );
+      expect(fake.calls[0]?.slice(0, 4)).toEqual(["run", "-d", "--name", name]);
+      expect(fake.calls.slice(1)).toEqual([["rm", "-f", name]]);
     });
 
     it("src/ has no kill, lsof or xargs", () => {
