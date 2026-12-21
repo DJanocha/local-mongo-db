@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 
 import type {
@@ -22,7 +23,14 @@ export type LocalMongoEnvKeyMapperInput = {
 };
 
 export type LocalMongoConfig = {
-  /** Podman container name. Defaults to `"mongodb"`. */
+  /**
+   * Podman container name; `--container-name` overrides it. Defaults to
+   * `local-mongo-<package name>-<port>`, from the nearest `package.json`
+   * above the config file (or the config dir's name when there is none),
+   * lowercased to `[a-z0-9_.-]`. So checkouts of one project share one
+   * container, and other projects get their own. Data lives in the
+   * `<containerName>_data` volume.
+   */
   containerName?: string;
   /** Local TCP port exposed by the container. Defaults to `27017`. */
   port?: number;
@@ -98,7 +106,6 @@ export type ResolvedLocalMongoConfig =
     };
 
 const DEFAULTS = {
-  containerName: "mongodb",
   port: 27017,
   version: "6.0.13-ubi8",
   hostedDbUrlEnvKey: "DATABASE_URL",
@@ -115,6 +122,39 @@ const resolvePath = (value: string, configDir: string | undefined): string => {
   if (path.isAbsolute(value)) return value;
   if (!configDir) return value;
   return path.resolve(configDir, value);
+};
+
+/** Lowercase, runs outside `[a-z0-9_.-]` become `-`, no edge dashes. */
+const sanitizeName = (value: string): string =>
+  value
+    .toLowerCase()
+    .replace(/[^a-z0-9_.-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+
+/** `name` of the nearest `package.json` at or above `dir`, if any. */
+const findPackageName = (dir: string): string | undefined => {
+  for (let current = dir; ; current = path.dirname(current)) {
+    const file = path.join(current, "package.json");
+    if (fs.existsSync(file)) {
+      try {
+        const { name } = JSON.parse(fs.readFileSync(file, "utf8")) as {
+          name?: unknown;
+        };
+        return typeof name === "string" ? name : undefined;
+      } catch {
+        return undefined;
+      }
+    }
+    if (path.dirname(current) === current) return undefined;
+  }
+};
+
+/** `local-mongo-<pkg>-<port>`, falling back to the dir's basename for `<pkg>`. */
+const deriveContainerName = (dir: string, port: number): string => {
+  const project =
+    sanitizeName(findPackageName(dir) ?? "") ||
+    sanitizeName(path.basename(dir));
+  return ["local-mongo", project, port].filter(Boolean).join("-");
 };
 
 /**
@@ -159,9 +199,13 @@ export function resolveConfig(
     return [...fromMapper, ...fromExtras];
   };
 
+  const port = config.port ?? DEFAULTS.port;
+
   return {
-    containerName: config.containerName ?? DEFAULTS.containerName,
-    port: config.port ?? DEFAULTS.port,
+    containerName:
+      config.containerName ??
+      deriveContainerName(path.resolve(configDir ?? process.cwd()), port),
+    port,
     version: config.version ?? DEFAULTS.version,
     dbSnapshotsPath: resolvePath(config.dbSnapshotsPath, configDir),
     envLocalPath: resolvePath(config.envLocalPath, configDir),
