@@ -13,16 +13,37 @@
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      },
+      "default": "./dist/index.js"
     },
     "./env": {
-      "types": "./dist/env.d.ts",
-      "import": "./dist/env.js"
+      "import": {
+        "types": "./dist/env.d.ts",
+        "default": "./dist/env.js"
+      },
+      "require": {
+        "types": "./dist/env.d.cts",
+        "default": "./dist/env.cjs"
+      },
+      "default": "./dist/env.js"
     },
     "./env/schema": {
-      "types": "./dist/env/schema.d.ts",
-      "import": "./dist/env/schema.js"
+      "import": {
+        "types": "./dist/env/schema.d.ts",
+        "default": "./dist/env/schema.js"
+      },
+      "require": {
+        "types": "./dist/env/schema.d.cts",
+        "default": "./dist/env/schema.cjs"
+      },
+      "default": "./dist/env/schema.js"
     }
   },
   "bin": {
@@ -34,7 +55,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "build": "tsup",
+    "build": "rm -rf dist && tsup",
     "prepublishOnly": "pnpm typecheck && pnpm test && pnpm build",
     "dev": "tsup --watch",
     "typecheck": "tsc --noEmit",
