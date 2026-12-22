@@ -39,10 +39,12 @@ export const canConnect = (port: number): Promise<boolean> =>
  * Runs `manager.start()` until it waits in the foreground, then presses
  * Ctrl+C (`process.emit("SIGINT")`, no real signal) and waits for cleanup.
  * Needs a manager built with `registerSignalHandlers: false`.
+ * `beforeExit` runs while the container is up, just before Ctrl+C.
  */
 export const startThenExit = async (
   manager: LocalMongoManager,
   options?: ContainerOptions,
+  beforeExit?: () => void,
 ): Promise<void> => {
   const listeners = process.listenerCount("SIGINT");
   let settled = false;
@@ -55,7 +57,10 @@ export const startThenExit = async (
   while (!settled && process.listenerCount("SIGINT") === listeners) {
     await delay(20);
   }
-  if (!settled) process.emit("SIGINT");
+  if (!settled) {
+    beforeExit?.();
+    process.emit("SIGINT");
+  }
   await running;
 };
 

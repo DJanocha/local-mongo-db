@@ -4,10 +4,6 @@ import path from "node:path";
 
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
-import {
-  podmanRuntime,
-  type ContainerRuntime,
-} from "../src/container-runtime";
 import { resolveConfig } from "../src/define-config";
 import { LocalMongoManager } from "../src/manager";
 import {
@@ -35,7 +31,6 @@ const exists = (kind: "container" | "volume", name: string): boolean =>
 
 const RUN_ID = randomBytes(4).toString("hex");
 const ownNames: string[] = [];
-const ownVolumes: string[] = [];
 const uniqueName = (label: string): string => {
   const name = `lmdb-it-${RUN_ID}-${label}`;
   ownNames.push(name);
@@ -55,10 +50,9 @@ describe.skipIf(!podmanAvailable)(
     afterAll(() => {
       for (const name of ownNames) {
         spawnSync("podman", ["rm", "-f", "-v", name], { stdio: "ignore" });
-      }
-      const volumes = [...ownVolumes, ...ownNames.map((n) => `${n}_data`)];
-      for (const volume of volumes) {
-        spawnSync("podman", ["volume", "rm", volume], { stdio: "ignore" });
+        spawnSync("podman", ["volume", "rm", `${name}_data`], {
+          stdio: "ignore",
+        });
       }
       if (tmpDir) cleanupTempDir(tmpDir);
     });
@@ -75,28 +69,26 @@ describe.skipIf(!podmanAvailable)(
         envKeyMapper: { dbUrl: "DATABASE_URL" },
       });
 
-    // The real runtime, except `rm` first notes the container's volumes:
-    // `rm -f` keeps the image's anonymous /data/configdb volume.
-    const runtime: ContainerRuntime = {
-      ...podmanRuntime,
-      rm(name) {
-        const mounts = podman(
-          "container",
-          "inspect",
-          "--format",
-          "{{range .Mounts}}{{.Name}} {{end}}",
-          name,
-        );
-        ownVolumes.push(...mounts.split(" ").filter(Boolean));
-        podmanRuntime.rm(name);
-      },
-    };
-
     const makeManager = (name: string, port: number) =>
       new LocalMongoManager(configFor(name, port), {
         registerSignalHandlers: false,
-        runtime,
       });
+
+    /**
+     * The container's anonymous volumes: every mounted volume but
+     * `<name>_data`. The image declares /data/configdb as one.
+     */
+    const anonymousVolumes = (name: string): string[] =>
+      podman(
+        "container",
+        "inspect",
+        "--format",
+        "{{range .Mounts}}{{.Name}} {{end}}",
+        name,
+      )
+        .trim()
+        .split(" ")
+        .filter((volume) => volume && volume !== `${name}_data`);
 
     /** A Mongo container started by the test itself, not by the manager. */
     const runMongo = (name: string, port: number, ...extra: string[]) =>
@@ -143,10 +135,29 @@ describe.skipIf(!podmanAvailable)(
 
     it("removes the container it created on exit and keeps its volume", async () => {
       const name = uniqueName("created");
+      let anonymous: string[] = [];
 
-      await startThenExit(makeManager(name, await freePort()));
+      await startThenExit(makeManager(name, await freePort()), undefined, () => {
+        anonymous = anonymousVolumes(name);
+      });
 
+      expect(anonymous).toHaveLength(1);
       expect(exists("container", name)).toBe(false);
+      expect(anonymous.filter((v) => exists("volume", v))).toEqual([]);
+      expect(exists("volume", `${name}_data`)).toBe(true);
+    });
+
+    it("--stop removes the container and its anonymous volumes, keeps its data volume", async () => {
+      const name = uniqueName("stopped");
+      const manager = makeManager(name, await freePort());
+      await manager.detach();
+      const anonymous = anonymousVolumes(name);
+
+      manager.stop();
+
+      expect(anonymous).toHaveLength(1);
+      expect(exists("container", name)).toBe(false);
+      expect(anonymous.filter((v) => exists("volume", v))).toEqual([]);
       expect(exists("volume", `${name}_data`)).toBe(true);
     });
   },
