@@ -19,6 +19,10 @@ Several checkouts and agents can now share one local Mongo container. The CLI to
 - `--container-name <name>`: set the container name for one run, over the config.
 - CJS exports: `.`, `/env` and `/env/schema` gain a `require` condition. They now load under ESM `import`, `require()` and tsx in CJS packages.
 
+### Fixed
+
+- Anonymous volumes are no longer leaked on exit or `--stop`. The container is removed with `podman rm -f -v`, which deletes the image's anonymous `/data/configdb` volume. The `<containerName>_data` volume stays.
+
 ### Library API unchanged
 
 The library API is unchanged. `defineConfig`, `resolveConfig`, `buildLocalMongoEnv`, all config fields and all existing CLI flags keep their signatures. Only the behavior listed under Breaking changes. For example, `resolveConfig` returns the derived `containerName` when the config sets none.

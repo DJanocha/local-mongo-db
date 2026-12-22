@@ -21,7 +21,10 @@ export type ContainerRuntime = {
   run(args: readonly string[]): void;
   start(name: string): void;
   stop(name: string): void;
-  /** `podman rm -f <name>`, exact name only. */
+  /**
+   * `podman rm -f -v <name>`, exact name only. `-v` removes the container's
+   * anonymous volumes only. The named `<name>_data` volume stays.
+   */
   rm(name: string): void;
   /** `true` when mongod inside the container answers a ping. */
   ping(name: string): boolean;
@@ -96,7 +99,7 @@ export const podmanRuntime: ContainerRuntime = {
   },
 
   rm(name) {
-    podman(["rm", "-f", name]);
+    podman(["rm", "-f", "-v", name]);
   },
 
   ping(name) {
