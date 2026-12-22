@@ -50,8 +50,6 @@ describe.skipIf(!podmanAvailable)(
     afterAll(() => {
       for (const name of ownNames) {
         spawnSync("podman", ["rm", "-f", "-v", name], { stdio: "ignore" });
-      }
-      for (const name of ownNames) {
         spawnSync("podman", ["volume", "rm", `${name}_data`], {
           stdio: "ignore",
         });
