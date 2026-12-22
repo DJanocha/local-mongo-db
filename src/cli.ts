@@ -1,9 +1,8 @@
-import { execSync } from "node:child_process";
-
 import { Command } from "commander";
 import inquirer from "inquirer";
 import { z } from "zod";
 
+import { podmanRuntime } from "./container-runtime";
 import {
   resolveConfig,
   type LocalMongoConfig,
@@ -12,6 +11,7 @@ import {
 import { LocalMongoManager } from "./manager";
 import { colors } from "./utils/colors";
 import { log } from "./utils/log";
+import { mightFailSync } from "./utils/sync";
 
 const loadActionSchema = z.object({ snapshot: z.string() });
 const saveActionSchema = z.object({ saveName: z.string() });
@@ -47,13 +47,10 @@ async function rootPrompt(
 ): Promise<RootAction> {
   const choices = buildRootActions(config);
 
-  let isAlreadyRunning = false;
-  try {
-    execSync(`lsof -i :${config.port}`, { stdio: "ignore" });
-    isAlreadyRunning = true;
-  } catch {
-    isAlreadyRunning = false;
-  }
+  // Our container only; podman being down just means "not running".
+  const isAlreadyRunning = !!mightFailSync(() =>
+    podmanRuntime.inspect(config.containerName),
+  ).result?.running;
 
   const actionResult = await inquirer.prompt<{ action: RootAction }>([
     {
@@ -63,8 +60,8 @@ async function rootPrompt(
       choices: choices.map((choice) => {
         if (choice === "start" && isAlreadyRunning) {
           return {
-            disabled: true,
-            name: `${choice} (already running)`,
+            disabled: false,
+            name: `${choice} ${colors.gray("(already running, will reuse)")}`,
             value: choice,
           };
         }
@@ -118,10 +115,13 @@ async function rootPrompt(
 async function handleUserChoice(
   action: RootAction,
   manager: LocalMongoManager,
+  config: ResolvedLocalMongoConfig,
 ): Promise<void> {
   switch (action) {
     case "start":
-      log.info("Starting with clean DB...");
+      log.info(
+        `Starting local MongoDB in container "${config.containerName}"...`,
+      );
       await manager.start();
       break;
     case "pull":
@@ -297,6 +297,23 @@ export function buildCli(
     .option("--save-as <name>", "Save current database state with given name")
     .option("--start", "Start local MongoDB without interactive wizard")
     .option(
+      "--detach",
+      "Start or reuse the container, wait until MongoDB answers, exit and leave it running",
+    )
+    .option("--keep-running", "Alias for --detach")
+    .option(
+      "--stop",
+      "Remove the named container; its data volume stays unless --reset",
+    )
+    .option(
+      "--reset",
+      "Delete the <container>_data volume; with --start, --detach or --stop",
+    )
+    .option(
+      "--container-name <name>",
+      `Podman container name (default: ${resolved.containerName})`,
+    )
+    .option(
       "-p, --port <number>",
       `MongoDB port (default: ${resolved.port})`,
       String(resolved.port),
@@ -321,10 +338,25 @@ export function buildCli(
       load?: string;
       saveAs?: string;
       start?: boolean;
+      detach?: boolean;
+      keepRunning?: boolean;
+      stop?: boolean;
+      reset?: boolean;
+      containerName?: string;
       push?: string;
       pushCurrent?: boolean;
       port: string;
     };
+    const detach = opts.detach || opts.keepRunning;
+
+    if (opts.stop && (opts.start || detach)) {
+      log.error("--stop cannot be combined with --start or --detach.");
+      process.exit(1);
+    }
+    if (opts.reset && !(opts.start || detach || opts.stop)) {
+      log.error("--reset needs --start, --detach or --stop.");
+      process.exit(1);
+    }
 
     const port = parseInt(opts.port, 10);
     if (isNaN(port) || port < 1 || port > 65535) {
@@ -333,11 +365,16 @@ export function buildCli(
       );
       process.exit(1);
     }
-    // Apply port override into resolved config so the manager picks it up.
-    const finalConfig: ResolvedLocalMongoConfig = {
-      ...resolved,
-      port,
-    };
+    // Resolve again so a derived container name picks up the --port override.
+    const finalConfig = resolveConfig(
+      {
+        ...config,
+        port,
+        containerName: opts.containerName ?? config.containerName,
+      },
+      configFilePath,
+    );
+    const { containerName } = finalConfig;
 
     const manager = new LocalMongoManager(finalConfig);
 
@@ -352,9 +389,23 @@ export function buildCli(
       process.exit(0);
     }
 
+    if (opts.stop) {
+      log.info(`Stopping local MongoDB container "${containerName}"...`);
+      manager.stop({ reset: opts.reset });
+      process.exit(0);
+    }
+
+    if (detach) {
+      log.info(
+        `Starting local MongoDB in container "${containerName}" (detached)...`,
+      );
+      await manager.detach({ reset: opts.reset });
+      process.exit(0);
+    }
+
     if (opts.start) {
-      log.info("Starting local MongoDB...");
-      await manager.start();
+      log.info(`Starting local MongoDB in container "${containerName}"...`);
+      await manager.start({ reset: opts.reset });
       return;
     }
 
@@ -434,7 +485,7 @@ export function buildCli(
     }
 
     const action = await rootPrompt(finalConfig);
-    await handleUserChoice(action, manager);
+    await handleUserChoice(action, manager, finalConfig);
   });
 
   return program;

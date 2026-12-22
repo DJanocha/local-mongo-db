@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
@@ -6,6 +7,62 @@ import { MongoMemoryServer } from "mongodb-memory-server";
 import { MongoClient } from "mongodb";
 
 import type { EnvVariable } from "../src/define-config";
+import type { ContainerOptions, LocalMongoManager } from "../src/manager";
+import { delay } from "../src/utils/async";
+
+/** A port nothing on 127.0.0.1 listens on right now. */
+export const freePort = (): Promise<number> =>
+  new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address() as net.AddressInfo;
+      server.close(() => resolve(port));
+    });
+  });
+
+/** `true` when 127.0.0.1:<port> accepts a TCP connection. */
+export const canConnect = (port: number): Promise<boolean> =>
+  new Promise((resolve) => {
+    const socket = net.connect({ host: "127.0.0.1", port });
+    const done = (ok: boolean) => {
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.setTimeout(2000);
+    socket.once("connect", () => done(true));
+    socket.once("timeout", () => done(false));
+    socket.once("error", () => done(false));
+  });
+
+/**
+ * Runs `manager.start()` until it waits in the foreground, then presses
+ * Ctrl+C (`process.emit("SIGINT")`, no real signal) and waits for cleanup.
+ * Needs a manager built with `registerSignalHandlers: false`.
+ * `beforeExit` runs while the container is up, just before Ctrl+C.
+ */
+export const startThenExit = async (
+  manager: LocalMongoManager,
+  options?: ContainerOptions,
+  beforeExit?: () => void,
+): Promise<void> => {
+  const listeners = process.listenerCount("SIGINT");
+  let settled = false;
+  const running = manager.start(options);
+  running.then(
+    () => (settled = true),
+    () => (settled = true),
+  );
+  // start() adds its SIGINT listener once the container is up.
+  while (!settled && process.listenerCount("SIGINT") === listeners) {
+    await delay(20);
+  }
+  if (!settled) {
+    beforeExit?.();
+    process.emit("SIGINT");
+  }
+  await running;
+};
 
 /** User shape used by every data-flow test. */
 export type User = {
